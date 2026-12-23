@@ -31,7 +31,9 @@ jobs:
           fi
 
       - name: Run the parser tests
-        run: python -m unittest discover -s examples/python
+        run: |
+          pip install -q -r examples/python/requirements.txt
+          python -m unittest discover -s examples/python
 
       - name: Export HTML
         run: |
