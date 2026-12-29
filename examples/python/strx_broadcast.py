@@ -1,10 +1,9 @@
 """
-Parser for the STRx BLE broadcast, protocol v1.9.
+Parser for the STRx BLE broadcast, specification v2.0.0.
 
-Turns the two service data payloads of an STRx device into fields, verifies and
-decrypts the level in the modes that protect it, and builds the display name.
-Nothing here talks to a radio: hand in the payloads a BLE library gives you, see
-scan.py for a bleak based scanner.
+Turns the payloads of a Simarine device into fields, verifies and decrypts the
+tank data, and builds the display name. Nothing here talks to a radio: hand in
+the payloads a BLE library gives you, see scan.py for a bleak based scanner.
 
 @see STRx-ble-advertising.md
 """
@@ -16,18 +15,27 @@ from typing import Optional
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
-# Service data UUIDs, either one identifies an STRx device
-ADVERTISING_UUID = "ea4a9703-a497-42a7-a177-f5a0b3214a0e"
+# Manufacturer data company ID, SIMARINE d.o.o.
+COMPANY_ID = 0x1166
+
+# Service data UUID of the scan response
 SCAN_RESPONSE_UUID = "ea4a96f3-a497-42a7-a177-f5a0b3214a0e"
 
-# Service data payload sizes without the 16 byte UUID
-ADVERTISING_PAYLOAD_SIZE = 10
-SCAN_RESPONSE_PAYLOAD_SIZE = 11
+# Payload layout, without company ID and UUID
+HEADER_VERSION = 1
+HEADER_SIZE = 11
+MIC_SIZE = 4
+TANK_DATA_SIZE = 5
+SCAN_RESPONSE_PAYLOAD_SIZE = 5
 
-# Reserved bits b4-7 of MODE_FLAGS and CONFIG_CHANGE_COUNTER must be masked off
-LOW_NIBBLE_MASK = 0x0F
+# PRODUCT_TYPE of tank level sensors and the ADV_DATA_VERSION this parser reads
+TANK_PRODUCT_TYPES = range(0x01, 0x10)
+TANK_ADV_DATA_VERSION = 1
 
-# Sentinels for fields that are invalid, not provisioned or withheld by the mode
+# Reserved bits b4-7 of MODE_FLAGS must be masked off to read the mode
+BEACON_MODE_MASK = 0x0F
+
+# Sentinels for fields that are invalid, not provisioned or not broadcast
 LEVEL_INVALID = 0xFFFF
 SERIAL_PREFIX_NONE = 0xFFFF
 TANK_VOLUME_TOTAL_UNKNOWN = 0xFFFF
@@ -35,21 +43,16 @@ TANK_TYPE_UNKNOWN = 0xFF
 
 # BEACON_MODE
 BEACON_OFF = 0x00
-BEACON_HIGH_SECURITY = 0x01
-BEACON_MED_SECURITY = 0x02
-BEACON_LOW_SECURITY = 0x03
-BEACON_PLAIN = 0x04
+BEACON_ENCRYPTED = 0x01
+BEACON_OPEN = 0x04
 
 BEACON_MODE_NAMES = {
-    BEACON_OFF: "BEACON_OFF",
-    BEACON_HIGH_SECURITY: "BEACON_HIGH_SECURITY",
-    BEACON_MED_SECURITY: "BEACON_MED_SECURITY",
-    BEACON_LOW_SECURITY: "BEACON_LOW_SECURITY",
-    BEACON_PLAIN: "BEACON_PLAIN",
+    BEACON_OFF: "Off",
+    BEACON_ENCRYPTED: "Encrypted",
+    BEACON_OPEN: "Open",
 }
-BEACON_MODES_ENCRYPTED = (BEACON_HIGH_SECURITY, BEACON_MED_SECURITY, BEACON_LOW_SECURITY)
 
-PRODUCT_NAMES = {0x01: "STR1", 0x02: "STR2", 0x03: "STR3"}
+PRODUCT_NAMES = {0x01: "STR1", 0x02: "STR2", 0x03: "STR3", 0x04: "STR4", 0x05: "STR5"}
 
 TANK_TYPE_NAMES = {
     0x00: "OTHER",
@@ -62,78 +65,79 @@ TANK_TYPE_NAMES = {
 # AES-CCM parameters, fixed by the protocol
 KEY_SIZE = 16
 NONCE_SIZE = 13
-TAG_SIZE = 4
+
+
+def build_display_name(product_type: int, serial_prefix: int) -> str:
+    """
+    Name shown to the user, matching the label on the device.
+
+    Args:
+        product_type: PRODUCT_TYPE of either packet
+        serial_prefix: SERIAL_PREFIX of either packet
+
+    Returns:
+        Product and serial, "STRx" for a newer tank sensor and "Simarine" for
+        any other product, without the serial if it is not provisioned
+    """
+    fallback = "STRx" if product_type in TANK_PRODUCT_TYPES else "Simarine"
+    product_name = PRODUCT_NAMES.get(product_type, fallback)
+    if serial_prefix == SERIAL_PREFIX_NONE:
+        return product_name
+    return f"{product_name}-{serial_prefix:04d}"
 
 
 @dataclass
 class ScanResponse:
-    """Fields of the scan response service data, sentinels kept as transmitted."""
+    """Fields of the scan response service data."""
 
     product_type: int
     protocol_major: int
     protocol_minor: int
     serial_prefix: int
+
+    @property
+    def display_name(self) -> str:
+        """Name shown to the user."""
+        return build_display_name(self.product_type, self.serial_prefix)
+
+
+@dataclass
+class Broadcast:
+    """Header of the advertising payload, the same for every product."""
+
+    product_type: int
+    serial_prefix: int
     mode_flags: int
     boot_counter: int
-    tank_volume_total_l: int
-    tank_type: int
+    message_counter: int
+    adv_data_version: int
+    payload: bytes
 
     @property
     def beacon_mode(self) -> int:
         """BEACON_MODE, the low nibble of MODE_FLAGS."""
-        return self.mode_flags & LOW_NIBBLE_MASK
-
-    @property
-    def encrypted(self) -> bool:
-        """True in the modes that protect LEVEL with AES-CCM."""
-        return self.beacon_mode in BEACON_MODES_ENCRYPTED
-
-    @property
-    def product_name(self) -> str:
-        """Product name, STRx for a product newer than this parser."""
-        return PRODUCT_NAMES.get(self.product_type, "STRx")
+        return self.mode_flags & BEACON_MODE_MASK
 
     @property
     def display_name(self) -> str:
-        """Name shown to the user, matching the label on the device."""
-        if self.serial_prefix == SERIAL_PREFIX_NONE:
-            return self.product_name
-        return f"{self.product_name}-{self.serial_prefix:04d}"
-
-    @property
-    def tank_volume_total(self) -> Optional[int]:
-        """Total tank volume in liters, None if unknown or withheld."""
-        if self.tank_volume_total_l == TANK_VOLUME_TOTAL_UNKNOWN:
-            return None
-        return self.tank_volume_total_l
-
-    @property
-    def tank_type_name(self) -> Optional[str]:
-        """Tank type name, None if unknown or withheld."""
-        if self.tank_type == TANK_TYPE_UNKNOWN:
-            return None
-        return TANK_TYPE_NAMES.get(self.tank_type, f"0x{self.tank_type:02x}")
+        """Name shown to the user."""
+        return build_display_name(self.product_type, self.serial_prefix)
 
 
 @dataclass
-class Advertisement:
-    """Fields of the advertising service data, LEVEL kept as raw bytes."""
+class TankData:
+    """Values of a tank level sensor, None if unknown."""
 
-    message_counter: int
-    level_bytes: bytes
-    mic: bytes
-    config_change_flags: int
-
-    @property
-    def config_change_counter(self) -> int:
-        """CONFIG_CHANGE_COUNTER, the low nibble of the byte."""
-        return self.config_change_flags & LOW_NIBBLE_MASK
+    level_permille: Optional[int]
+    volume_total_l: Optional[int]
+    tank_type: Optional[int]
 
     @property
-    def level_plain(self) -> Optional[int]:
-        """LEVEL read as plaintext, only meaningful in BEACON_PLAIN."""
-        level = struct.unpack("<H", self.level_bytes)[0]
-        return None if level == LEVEL_INVALID else level
+    def tank_type_name(self) -> Optional[str]:
+        """Tank type name, None if unknown."""
+        if self.tank_type is None:
+            return None
+        return TANK_TYPE_NAMES.get(self.tank_type, f"0x{self.tank_type:02x}")
 
 
 def parse_scan_response(payload: bytes) -> ScanResponse:
@@ -144,174 +148,100 @@ def parse_scan_response(payload: bytes) -> ScanResponse:
         payload: Service data for SCAN_RESPONSE_UUID, without the UUID
 
     Returns:
-        ScanResponse, trailing bytes of a newer minor version are ignored
+        ScanResponse, trailing bytes are ignored
 
     Raises:
-        ValueError: payload shorter than the v1.9 layout
+        ValueError: payload too short
     """
     if len(payload) < SCAN_RESPONSE_PAYLOAD_SIZE:
         raise ValueError(f"scan response payload too short: {len(payload)} bytes")
-    fields = struct.unpack("<BBBHBHHB", payload[:SCAN_RESPONSE_PAYLOAD_SIZE])
-    return ScanResponse(*fields)
+    return ScanResponse(*struct.unpack("<BBBH", payload[:SCAN_RESPONSE_PAYLOAD_SIZE]))
 
 
-def parse_advertisement(payload: bytes) -> Advertisement:
+def parse_broadcast(payload: bytes) -> Broadcast:
     """
-    Parse the advertising service data.
+    Parse the header of the advertising payload, for any product and data version.
 
     Args:
-        payload: Service data for ADVERTISING_UUID, without the UUID
+        payload: Manufacturer data for COMPANY_ID, without the company ID
 
     Returns:
-        Advertisement, trailing bytes of a newer minor version are ignored
+        Broadcast, hand it to read_broadcast() for the values
 
     Raises:
-        ValueError: payload shorter than the v1.9 layout
+        ValueError: payload too short for the header and the MIC, or another
+            HEADER_VERSION
     """
-    if len(payload) < ADVERTISING_PAYLOAD_SIZE:
+    if len(payload) < HEADER_SIZE + MIC_SIZE:
         raise ValueError(f"advertising payload too short: {len(payload)} bytes")
-    return Advertisement(
-        message_counter=int.from_bytes(payload[0:3], "little"),
-        level_bytes=bytes(payload[3:5]),
-        mic=bytes(payload[5:9]),
-        config_change_flags=payload[9],
+    if payload[0] != HEADER_VERSION:
+        raise ValueError(f"unknown header version: {payload[0]}")
+    return Broadcast(
+        *struct.unpack("<BHBH", payload[1:7]),
+        message_counter=int.from_bytes(payload[7:10], "little"),
+        adv_data_version=payload[10],
+        payload=bytes(payload),
     )
 
 
-def build_nonce(serial_prefix: int, boot_counter: int, message_counter: int,
-                config_change_counter: int) -> bytes:
+def decrypt_data(broadcast: Broadcast, key: bytes) -> Optional[bytes]:
     """
-    AES-CCM nonce of one message, every field is public.
+    Verify the MIC and decrypt everything between the header and the MIC.
 
     Args:
-        serial_prefix: SERIAL_PREFIX as transmitted
-        boot_counter: BOOT_COUNTER from the scan response
-        message_counter: MESSAGE_COUNTER from the advertising packet
-        config_change_counter: CONFIG_CHANGE_COUNTER, reserved bits masked off
-
-    Returns:
-        13 byte nonce
-    """
-    nonce = (struct.pack("<HH", serial_prefix, boot_counter)
-             + message_counter.to_bytes(3, "little")
-             + bytes([config_change_counter & LOW_NIBBLE_MASK]))
-    return nonce.ljust(NONCE_SIZE, b"\x00")
-
-
-def decrypt_level(key: bytes, scan_response: ScanResponse,
-                  advertisement: Advertisement) -> Optional[int]:
-    """
-    Verify the MIC and recover LEVEL.
-
-    Args:
+        broadcast: Encrypted message
         key: 16 byte encryption key shown in the app
-        scan_response: Last scan response of the device
-        advertisement: Advertising packet to verify
 
     Returns:
-        Level in permille, LEVEL_INVALID if the device had none, None if the
-        tag did not verify
+        Decrypted data, None if the MIC did not verify
     """
-    nonce = build_nonce(scan_response.serial_prefix, scan_response.boot_counter,
-                        advertisement.message_counter, advertisement.config_change_counter)
-    aad = bytes([scan_response.beacon_mode])
+    header = broadcast.payload[:HEADER_SIZE]
+    # SERIAL_PREFIX, BOOT_COUNTER, MESSAGE_COUNTER, padded with zeros
+    nonce = (header[2:4] + header[5:10]).ljust(NONCE_SIZE, b"\x00")
     try:
-        plaintext = AESCCM(key, tag_length=TAG_SIZE).decrypt(
-            nonce, advertisement.level_bytes + advertisement.mic, aad)
+        return AESCCM(key, tag_length=MIC_SIZE).decrypt(nonce, broadcast.payload[HEADER_SIZE:], header)
     except InvalidTag:
         return None
-    return struct.unpack("<H", plaintext)[0]
 
 
-def encrypt_level(key: bytes, scan_response: ScanResponse, message_counter: int,
-                  config_change_counter: int, level: int) -> tuple[bytes, bytes]:
+def read_broadcast(broadcast: Broadcast, key: Optional[bytes] = None) -> Optional[TankData]:
     """
-    Encrypt LEVEL the way the device does, for tests and simulators.
+    Values of one message, decrypted when the mode calls for it.
+
+    Keeps no state: the caller refuses replays and the downgrade to Open, see
+    Device in scan.py.
 
     Args:
-        key: 16 byte encryption key
-        scan_response: Scan response the message is broadcast under
-        message_counter: MESSAGE_COUNTER of the message
-        config_change_counter: CONFIG_CHANGE_COUNTER of the message
-        level: Level in permille
+        broadcast: Message to read
+        key: 16 byte encryption key, None if the host has none
 
     Returns:
-        (level_bytes, mic) as they go out in the advertising packet
+        TankData, None if the message has no values this host can read: another
+        product or data version, broadcast off, no key, or a MIC that did not verify
+
+    Raises:
+        ValueError: key is not 16 bytes
     """
-    nonce = build_nonce(scan_response.serial_prefix, scan_response.boot_counter,
-                        message_counter, config_change_counter)
-    aad = bytes([scan_response.beacon_mode])
-    sealed = AESCCM(key, tag_length=TAG_SIZE).encrypt(nonce, struct.pack("<H", level), aad)
-    return sealed[:2], sealed[2:]
+    if key is not None and len(key) != KEY_SIZE:
+        raise ValueError(f"key must be {KEY_SIZE} bytes, got {len(key)}")
+    if broadcast.product_type not in TANK_PRODUCT_TYPES or broadcast.adv_data_version != TANK_ADV_DATA_VERSION:
+        return None
 
+    if broadcast.beacon_mode == BEACON_OPEN:
+        data = broadcast.payload[HEADER_SIZE:-MIC_SIZE]
+    elif broadcast.beacon_mode == BEACON_ENCRYPTED and key is not None:
+        data = decrypt_data(broadcast, key)
+    else:
+        return None
+    if data is None or len(data) < TANK_DATA_SIZE:
+        return None
 
-def read_level(scan_response: ScanResponse, advertisement: Advertisement,
-               key: Optional[bytes] = None) -> tuple[Optional[int], str]:
-    """
-    Level of one message, decrypted when the mode calls for it.
-
-    Args:
-        scan_response: Last scan response of the device
-        advertisement: Advertising packet to read
-        key: Encryption key, None if the host has none
-
-    Returns:
-        (level in permille or None, reason when None)
-    """
-    mode = scan_response.beacon_mode
-    if mode not in BEACON_MODE_NAMES:
-        return None, "unknown BEACON_MODE, LEVEL not parsed"
-    if mode == BEACON_OFF:
-        return None, "broadcast is off"
-
-    if not scan_response.encrypted:
-        level = advertisement.level_plain
-        return (level, "") if level is not None else (None, "no valid level")
-
-    if advertisement.level_plain is None and not any(advertisement.mic):
-        return None, "device could not encrypt"
-    if key is None:
-        return None, "encryption key needed"
-
-    level = decrypt_level(key, scan_response, advertisement)
-    if level is None:
-        return None, "MIC failed, wrong or regenerated key"
-    if level == LEVEL_INVALID:
-        return None, "no valid level"
-    return level, ""
-
-
-class CounterGuard:
-    """
-    Rejects messages that are not newer than the last one accepted.
-
-    A repeat of the last counter pair is the same message advertised again,
-    not a replay. Create one guard per device address.
-    """
-
-    NEW = "new"
-    REPEAT = "repeat"
-    REPLAY = "replay"
-
-    def __init__(self) -> None:
-        self.last: Optional[tuple[int, int]] = None
-
-    def check(self, boot_counter: int, message_counter: int) -> str:
-        """
-        Classify one message against the last one accepted.
-
-        Args:
-            boot_counter: BOOT_COUNTER from the scan response
-            message_counter: MESSAGE_COUNTER from the advertising packet
-
-        Returns:
-            NEW, REPEAT or REPLAY
-        """
-        counters = (boot_counter, message_counter)
-        if self.last is None or counters > self.last:
-            self.last = counters
-            return self.NEW
-        return self.REPEAT if counters == self.last else self.REPLAY
+    level, volume, tank_type = struct.unpack("<HHB", data[:TANK_DATA_SIZE])
+    return TankData(
+        level_permille=None if level == LEVEL_INVALID else level,
+        volume_total_l=None if volume == TANK_VOLUME_TOTAL_UNKNOWN else volume,
+        tank_type=None if tank_type == TANK_TYPE_UNKNOWN else tank_type,
+    )
 
 
 def key_from_hex(text: str) -> bytes:
@@ -325,9 +255,9 @@ def key_from_hex(text: str) -> bytes:
         16 key bytes
 
     Raises:
-        ValueError: not 16 bytes of hexadecimal
+        ValueError: not 32 hexadecimal digits
     """
-    key = bytes.fromhex(text.replace(":", "").replace(" ", ""))
-    if len(key) != KEY_SIZE:
-        raise ValueError(f"key must be {KEY_SIZE} bytes, got {len(key)}")
-    return key
+    digits = text.replace(":", "").replace(" ", "")
+    if len(digits) != 2 * KEY_SIZE:
+        raise ValueError(f"key must be {2 * KEY_SIZE} hex digits, got {len(digits)}")
+    return bytes.fromhex(digits)

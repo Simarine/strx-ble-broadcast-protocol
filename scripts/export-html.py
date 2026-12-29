@@ -58,6 +58,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             border-radius: 3px;
             font-family: 'Consolas', 'Monaco', monospace;
         }}
+        th code {{ color: #333; }}
         pre {{ background-color: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }}
         pre code {{ background-color: transparent; padding: 0; }}
         .mermaid {{ background-color: #fff; padding: 10px; margin: 1em 0; }}

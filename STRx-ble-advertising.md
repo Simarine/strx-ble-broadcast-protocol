@@ -1,10 +1,10 @@
-<!-- Public specification of the STRx BLE broadcast. The version in the title is this document's own, independent of the firmware protocol version carried on the wire; bump it on every content change and tag the commit with the same version, which publishes a release with the HTML export. This document is handed to customers and third parties on its own, so it must not refer to the connected protocol document. scripts/export-html.py renders it to a single HTML file with the images under docs/img embedded. -->
+<!-- Public specification of the STRx BLE broadcast. The version in the title is this document's own, independent of HEADER_VERSION, ADV_DATA_VERSION and PROTOCOL_VERSION on the wire; bump it on every content change and tag the commit with the same version, which publishes a release with the HTML export. This document is handed to customers and third parties on its own, so it must stand on its own. scripts/export-html.py renders it to a single HTML file with the images under docs/img embedded. -->
 
-# STRx BLE Broadcasting and Device Discovery v1.0.0
+# STRx BLE Broadcasting and Device Discovery v2.0.0
 
-This document describes how the STRx radar tank level meter announces itself over Bluetooth Low Energy and how it broadcasts the tank level: the advertising parameters, the service data UUIDs used to filter STRx devices while scanning, the layout of the advertising and scan response payloads, how the broadcast is protected, and how to build the device display name shown to the user. It covers everything a host application needs to discover a device and read the broadcast tank data without connecting to it. The broadcast is switched on, and its encryption key obtained, in the Simarine Connect app, see _Enabling the Broadcast_.
+This document describes how the STRx radar tank level meter announces itself over Bluetooth Low Energy and how it broadcasts the tank data: the advertising parameters, the layout of the advertising and scan response payloads, how the broadcast is protected, and how to build the device display name shown to the user. It covers everything a host application needs to discover a device and read its tank data without connecting to it. The broadcast is switched on, and its encryption key obtained, in the Simarine Connect app, see _Enabling the Broadcast_.
 
-Hosts that also connect to the device to configure it need the *STRx Bluetooth Protocol* specification, which Simarine provides to integration partners.
+One advertising packet carries everything needed to identify, decrypt and show a tank, so a passive scan is enough. Devices with older firmware use a different layout, described by v1.0.0 of this document.
 
 ## Device Discovery and Filtering
 
@@ -21,34 +21,34 @@ while connected to the device. Open the settings with the gear icon on the main 
    <img src="docs/img/app_main_settings_device_managament_broadcast_settings_off.jpg" alt="Broadcast Settings, Broadcast Mode off" width="160"> <img src="docs/img/app_main_settings_device_managament_broadcast_settings_on.jpg" alt="Broadcast Settings, Broadcast Mode on" width="160">
 
 2. Choose **Encryption**. The setting decides what a host can read without the key and is
-   advertised back as `BEACON_MODE`, see _Broadcast Modes_:
+   advertised as `BEACON_MODE`, see _Broadcast Modes_:
 
    <img src="docs/img/app_main_settings_device_managament_broadcast_settings_encryption.jpg" alt="Encryption setting" width="160">
 
-   | App setting        | `BEACON_MODE`          | Readable without the key                       |
-   |--------------------|------------------------|------------------------------------------------|
-   | Broadcast Mode off | `BEACON_OFF`           | Tank description                               |
-   | High Security      | `BEACON_HIGH_SECURITY` | Nothing                                        |
-   | Medium Security    | `BEACON_MED_SECURITY`  | Tank description for one minute after a change |
-   | Low Security       | `BEACON_LOW_SECURITY`  | Tank description                               |
-   | Open               | `BEACON_PLAIN`         | Level and tank description                     |
+   | App setting        | `BEACON_MODE` | Readable without the key    |
+   |--------------------|---------------|-----------------------------|
+   | Broadcast Mode off | Off           | Nothing, no values are sent |
+   | Encrypted          | Encrypted     | Nothing                     |
+   | Open               | Open          | Level, tank volume and type |
 
-3. For the three Security settings, hand the encryption key to the host: **Show Encryption Key**
-   opens the **Encryption Key** dialog, which shows the key as 32 hexadecimal digits and copies it
-   to the clipboard with **Copy**. The digits are the 16 key bytes in order, the first pair is
-   byte 0, see _Broadcast Encryption_. Open needs no key.
+   Older app versions, as in the screenshot, show High, Medium and Low Security instead of
+   Encrypted. All three mean Encrypted on this firmware.
+
+3. For Encrypted, hand the encryption key to the host: **Show Encryption Key** opens the
+   **Encryption Key** dialog, which shows the key as 32 hexadecimal digits and copies it to the
+   clipboard with **Copy**. The digits are the 16 key bytes in order, the first pair is byte 0,
+   see _Broadcast Encryption_. Open needs no key.
 
    <img src="docs/img/app_main_settings_device_managament_broadcast_settings_enryption_key.jpg" alt="Encryption Key dialog" width="160">
 
-Two actions replace the key, and every host holding the old one stops being able to read the level
+Two actions replace the key, and every host holding the old one stops being able to read the values
 until it is given the new one:
 
 - **Regenerate Encryption Key** in Broadcast Settings.
-- **Device Management -> Factory Reset**, which also restarts the counters of the broadcast, see
-  _Counter Rules_.
+- **Device Management -> Factory Reset**, which also restarts `BOOT_COUNTER`, see _Counter Rules_.
 
-The tank description the broadcast carries, `TANK_VOLUME_TOTAL` and `TANK_TYPE`, comes from the
-full tank volume and the fluid type entered under **Device Settings**.
+`TANK_VOLUME_TOTAL` and `TANK_TYPE` in the broadcast come from the full tank volume and the fluid
+type entered under **Device Settings**.
 
 ### Advertising Parameters
 
@@ -60,206 +60,201 @@ full tank volume and the fluid type entered under **Device Settings**.
 | Address Type          | Identity (Public)                                    |
 
 The two periods are different things: the controller sends the advertising packet every 62.5 to
-250 ms, while the payload in it is refreshed once a second while the broadcast is on and stands
-still otherwise. Every packet sent in between repeats the same message, so a scanner that wants
-each message once keys on `MESSAGE_COUNTER`, not on the number of packets it hears.
+250 ms, while the payload in it is refreshed once a second while the broadcast is on. Every packet
+sent in between repeats the same message, so a scanner that wants each message once keys on
+`MESSAGE_COUNTER`, not on the number of packets it hears.
 
 The advertiser is connectable, so it stops while a host is connected: a device that another host is
 already connected to does not show up in a scan.
 
-### Filtering STRx Devices
+### Filtering Devices
 
-A device announces itself with two packets, each carrying one `BT_DATA_SVC_DATA128` field under its
-own UUID:
+| Packet                     | Look for                                                  | Payload                          |
+|----------------------------|-----------------------------------------------------------|----------------------------------|
+| Advertising (`ADV_IND`)    | Manufacturer data, company ID `0x1166`                    | Identity, mode, tank data        |
+| Scan response (`SCAN_RSP`) | Service data, UUID `ea4a96f3-a497-42a7-a177-f5a0b3214a0e` | Identity, to find, name, connect |
 
-| Packet                     | UUID                                                        | Payload                           |
-|----------------------------|-------------------------------------------------------------|-----------------------------------|
-| Advertising (`ADV_IND`)    | `ea4a9703-a497-42a7-a177-f5a0b3214a0e` (Advertising UUID)   | Live tank level                   |
-| Scan response (`SCAN_RSP`) | `ea4a96f3-a497-42a7-a177-f5a0b3214a0e` (Scan Response UUID) | Identity, flags and tank metadata |
+Both packets are the same for every Simarine product. Either one identifies a Simarine device, and
+`PRODUCT_TYPE` in both tells which product it is. **Check `PRODUCT_TYPE` before treating a device as
+a tank level sensor**, see _Unknown Products and Versions_.
 
-Either UUID identifies a valid STRx device while scanning. The scan response is only returned to an
-active scan (scan request), so a passive scanner sees the advertising packet alone. The two packets
-belong together when they arrive from the same device address.
+The scan response is only sent to an active scan and is never needed to read the broadcast.
 
 ### Packet Conventions
 
-All multi-byte fields are little-endian, including the 128-bit UUIDs (transmitted LSB first, i.e.
-the reverse of the string form). `MODE_FLAGS` bit 0 is the least significant bit.
+All multi-byte fields are little-endian, including the company ID and the 128-bit UUID (transmitted
+LSB first, i.e. the reverse of the string form). Bit 0 is the least significant bit. Offsets count
+from the first byte after the company ID or the UUID.
 
 ### Advertising Packet (ADV_IND)
 
-| Field        | Type                | Size                           | Description                     |
-|--------------|---------------------|--------------------------------|---------------------------------|
-| Flags        | BT_DATA_FLAGS       | 1 byte + (2 B length & type)   | General discoverable, no BR/EDR |
-| Service Data | BT_DATA_SVC_DATA128 | 26 bytes + (2 B length & type) | Advertising UUID + payload      |
+| Field             | Type                      | Size                           | Description                     |
+|-------------------|---------------------------|--------------------------------|---------------------------------|
+| Flags             | BT_DATA_FLAGS             | 1 byte + (2 B length & type)   | General discoverable, no BR/EDR |
+| Manufacturer Data | BT_DATA_MANUFACTURER_DATA | 22 bytes + (2 B length & type) | Company ID + payload            |
 
-`TOTAL = (1 + 2) + (26 + 2) = 31 bytes`, the whole AdvData of a legacy `ADV_IND` PDU, nothing left.
+`TOTAL = (1 + 2) + (22 + 2) = 27 bytes` of the 31 bytes available in a legacy `ADV_IND` PDU.
 
-#### Advertising Service Data Layout
+**Company ID:** `0x1166`, SIMARINE d.o.o., transmitted as `66 11`.
 
-```mermaid
----
-title: "Advertising Data - Service Data"
----
-packet-beta
-0-127: "ADV_UUID (16 bytes)"
-128-151: "MESSAGE_COUNTER (u24)"
-152-167: "LEVEL (u16) [‰]"
-168-199: "MIC (4 bytes)"
-200-207: "CONFIG_CHANGE_COUNTER (u8)"
-```
-
-**Advertising UUID:** `ea4a9703-a497-42a7-a177-f5a0b3214a0e`
-
-- `MESSAGE_COUNTER` - Incremented once per second (1 Hz) while a broadcast message goes out: the
-  broadcast is on, the advertiser runs and nobody is connected. It stands still otherwise, since
-  the connectable advertiser stops while a host is connected and no message goes out. Together with
-  `BOOT_COUNTER` from the scan response it forms the AES-CCM nonce, and it lets the host reject
-  replayed advertisements.
-- `LEVEL` - Current tank level in permille (0-1000). Value `0xFFFF` indicates invalid/not
-  available: the broadcast is off, the device has no valid measurement yet, or a Security mode could
-  not encrypt, since the device never falls back to plaintext. See _Reading the Broadcast Level_.
-- `MIC` - AES-CCM tag authenticating `LEVEL`, see _Broadcast Encryption_. Only meaningful in the
-  modes that encrypt, the three `BEACON_*_SECURITY` modes; transmitted as zero in the others.
-- `CONFIG_CHANGE_COUNTER` - A 4 bit counter with room for flags that may be added later:
-  - b0-3 - Incremented whenever `TANK_VOLUME_TOTAL`, `TANK_TYPE` or `BEACON_MODE` changes as it
-    goes out, so a field the mode withholds does not count while it stays withheld, and neither
-    does the end of the `BEACON_MED_SECURITY` window, which tells a host nothing new. Persisted, so
-    it survives a reboot, and starts over with a factory reset. Wraps from 15 to 0. Also part of
-    the AES-CCM nonce, see _Broadcast Encryption_.
-
-    It is in the packet a passive listener hears, so a host that sees it differ from the last value
-    it holds for the device knows the scan response has changed and performs an active scan to read
-    it again. Sixteen changes while a host is out of range bring it back to the value the host
-    holds, so a host that has not heard the device for a while should rescan anyway.
-  - b4-7 - Reserved, transmitted as 0. Hosts must mask these bits off so that future flags do not
-    break parsing.
-
-### Scan Response Packet (SCAN_RSP)
-
-| Field        | Type                | Size                           | Description                  |
-|--------------|---------------------|--------------------------------|------------------------------|
-| Service Data | BT_DATA_SVC_DATA128 | 27 bytes + (2 B length & type) | Scan Response UUID + payload |
-
-`TOTAL = 27 + 2 = 29 bytes` of the 31 bytes available in a legacy `SCAN_RSP` PDU, 2 bytes left.
-
-#### Scan Response Service Data Layout
+#### Advertising Payload Layout
 
 ```mermaid
 ---
-title: "Scan Response - Service Data"
+title: "Advertising Data - Payload after the Company ID"
 ---
 packet-beta
-0-127: "SCAN_RSP_UUID (16 bytes)"
-128-135: "PRODUCT_TYPE (u8)"
-136-143: "PROTOCOL_VERSION_MAJOR (u8)"
-144-151: "PROTOCOL_VERSION_MINOR (u8)"
-152-167: "SERIAL_PREFIX (u16)"
-168-175: "MODE_FLAGS (u8)"
-176-191: "BOOT_COUNTER (u16)"
-192-207: "TANK_VOLUME_TOTAL (u16) [l]"
-208-215: "TANK_TYPE (u8)"
+0-7: "HEADER_VERSION (u8)"
+8-15: "PRODUCT_TYPE (u8)"
+16-31: "SERIAL_PREFIX (u16)"
+32-39: "MODE_FLAGS (u8)"
+40-55: "BOOT_COUNTER (u16)"
+56-79: "MESSAGE_COUNTER (u24)"
+80-87: "ADV_DATA_VERSION (u8)"
+88-103: "LEVEL (u16) [‰]"
+104-119: "TANK_VOLUME_TOTAL (u16) [l]"
+120-127: "TANK_TYPE (u8)"
+128-159: "MIC (4 bytes)"
 ```
 
-**Scan Response UUID:** `ea4a96f3-a497-42a7-a177-f5a0b3214a0e`
+| Offset | Field               | Type    | Part                           |
+|--------|---------------------|---------|--------------------------------|
+| 0      | `HEADER_VERSION`    | u8      | Header, same for every product |
+| 1      | `PRODUCT_TYPE`      | u8      | Header, same for every product |
+| 2      | `SERIAL_PREFIX`     | u16     | Header                         |
+| 4      | `MODE_FLAGS`        | u8      | Header                         |
+| 5      | `BOOT_COUNTER`      | u16     | Header                         |
+| 7      | `MESSAGE_COUNTER`   | u24     | Header                         |
+| 10     | `ADV_DATA_VERSION`  | u8      | Header                         |
+| 11     | `LEVEL`             | u16     | Data of tank level sensors     |
+| 13     | `TANK_VOLUME_TOTAL` | u16     | Data                           |
+| 15     | `TANK_TYPE`         | u8      | Data                           |
+| 16     | `MIC`               | 4 bytes | Always the last 4 bytes        |
 
-- `PRODUCT_TYPE` - Product identifier:
+- `HEADER_VERSION` - Version of the header, `1` for the layout above.
+- `PRODUCT_TYPE` - Decides which data follows the header:
   - `0x01` = STR1 (Analog output)
-  - `0x02` = STR2 (NMEA2000 output)
-  - `0x03` = STR3 (RV-C output)
-
-  An unknown value indicates a newer product and must not cause the device to be discarded.
-- `PROTOCOL_VERSION_MAJOR` - Incremented on incompatible changes to this layout or to the connected
-  protocol. A host that does not know this major version should not parse the payload beyond this
-  field.
-- `PROTOCOL_VERSION_MINOR` - Incremented on backward-compatible additions, typically new trailing
-  fields. A host may safely ignore fields it does not recognise.
-
-  The two fields carry the firmware's protocol version, which also moves when only the connected
-  protocol changes. It is not the version of this document; each release of this document states
-  the firmware protocol versions it describes.
+  - `0x02` = STR2 (CAN bus)
+  - `0x03` = STR3 (CAN bus)
+  - `0x04` = STR4 (Analog output)
+  - `0x05` = STR5 (Analog output)
+  - `0x06` - `0x0F` = Reserved for further tank level sensors, with the same data
 - `SERIAL_PREFIX` - Last 4 digits of the serial number (`serial_number % 10000`), range [0-9999].
-  `0xFFFF` if the serial number is not provisioned yet. Rendered zero-padded to four digits, see
-  _Constructing the Display Name_. It stays in the scan response by design: the display name and
-  the nonce need it, and it adds no tracking beyond what the public identity address already
-  allows.
-- `MODE_FLAGS` - The broadcast mode, with room for flags that may be added later:
-  - b0-3 `BEACON_MODE` - What the device broadcasts and how, see _Broadcast Modes_. It is the
-    Broadcast Mode and Encryption setting chosen in the app, so a host reads the configured mode
-    back without connecting.
-  - b4-7 - Reserved, transmitted as 0. Hosts must mask these bits off so that future flags do not
-    break parsing.
-- `BOOT_COUNTER` - Persisted on the device and incremented before the first advertisement of a boot
-  goes out, and again whenever `MESSAGE_COUNTER` wraps. It forms the high part of the AES-CCM
-  nonce, so the pair only ever counts up, see _Broadcast Encryption_.
-- `TANK_VOLUME_TOTAL` - Total tank volume (l): the full tank volume entered in the app, rounded
-  down to whole liters. Tanks of 65535 l and more are reported as 65534, so they stay apart from
-  the unknown value. `0xFFFF` if the tank is not configured yet, or withheld by
-  `BEACON_HIGH_SECURITY`, and by `BEACON_MED_SECURITY` outside its one minute window.
-- `TANK_TYPE` - Tank type, the fluid type chosen in the app:
+  `0xFFFF` if the serial number is not provisioned yet.
+- `MODE_FLAGS`:
+  - b0-3 `BEACON_MODE` - The Broadcast Mode and Encryption setting chosen in the app, see
+    _Broadcast Modes_.
+  - b4-7 - Reserved, transmitted as 0. Mask them off to read the mode, but authenticate the byte as
+    received, see _Associated Data_.
+- `BOOT_COUNTER` - Incremented on every boot and whenever `MESSAGE_COUNTER` wraps.
+- `MESSAGE_COUNTER` - Incremented with every new message: once a second while the broadcast is on and
+  nobody is connected, and at once when a setting changes the message. With `BOOT_COUNTER` it
+  identifies the message, see _Counter Rules_.
+- `ADV_DATA_VERSION` - Version of the data between header and `MIC`, `1` for the layout above. Tank
+  level sensors share one version, other products count their own.
+- `LEVEL` - Current tank level in permille (0-1000). `0xFFFF` if invalid or not available.
+- `TANK_VOLUME_TOTAL` - Full tank volume entered in the app, rounded down to whole liters. Tanks of
+  65535 l and more are reported as 65534. `0xFFFF` if unknown.
+- `TANK_TYPE` - Fluid type chosen in the app, `0xFF` if unknown:
   - `OTHER = 0x00` (Undefined fluid)
   - `FRESH_WATER = 0x01`
   - `GRAY_WATER = 0x02`
   - `BLACK_WATER = 0x03`
   - `FUEL = 0x04`
+- `MIC` - AES-CCM tag, see _Broadcast Encryption_. Zero when the message is not encrypted.
 
-  `0xFF` if the tank is not configured yet, or withheld the same way as `TANK_VOLUME_TOTAL`.
+The tank volume in liters is `LEVEL / 1000 × TANK_VOLUME_TOTAL`, when both are known.
+
+#### Unknown Products and Versions
+
+`HEADER_VERSION` is always the first byte and `MIC` the last 4. The header is the same for every
+product, so every device with a known `HEADER_VERSION` can be named.
+
+| Received                                  | Host does                                    |
+|-------------------------------------------|----------------------------------------------|
+| Unknown `HEADER_VERSION`                  | Ignore it, the scan response has the name    |
+| `PRODUCT_TYPE` `0x06` - `0x0F`            | Read it as a tank level sensor               |
+| Any other unknown `PRODUCT_TYPE`          | Show an unknown Simarine device, no values   |
+| Unknown `ADV_DATA_VERSION`                | Show the device by name, no values           |
+| Unknown `BEACON_MODE`                     | Show the device by name, no values           |
+| Data longer than the layout               | Read the known fields, ignore the extra ones |
+| Data shorter than the layout              | Show the device by name, no values           |
+| Payload under 15 bytes (header and `MIC`) | Ignore it                                    |
+
+New fields are added between the last known field and `MIC` without a new `ADV_DATA_VERSION`, so
+locate `MIC` from the end of the payload. The extra bytes are encrypted and authenticated like the rest.
+
+### Scan Response Packet (SCAN_RSP)
+
+| Field        | Type                | Size                           | Description                  |
+|--------------|---------------------|--------------------------------|------------------------------|
+| Service Data | BT_DATA_SVC_DATA128 | 21 bytes + (2 B length & type) | Scan Response UUID + payload |
+
+`TOTAL = 21 + 2 = 23 bytes` of the 31 bytes available in a legacy `SCAN_RSP` PDU.
+
+**Scan Response UUID:** `ea4a96f3-a497-42a7-a177-f5a0b3214a0e`
+
+#### Scan Response Payload Layout
+
+```mermaid
+---
+title: "Scan Response - Payload after the UUID"
+---
+packet-beta
+0-7: "PRODUCT_TYPE (u8)"
+8-15: "PROTOCOL_VERSION_MAJOR (u8)"
+16-23: "PROTOCOL_VERSION_MINOR (u8)"
+24-39: "SERIAL_PREFIX (u16)"
+```
+
+| Offset | Field                    | Type | Description                                   |
+|--------|--------------------------|------|-----------------------------------------------|
+| 0      | `PRODUCT_TYPE`           | u8   | Same value as in the advertising packet       |
+| 1      | `PROTOCOL_VERSION_MAJOR` | u8   | Version of the interface used once connected, |
+| 2      | `PROTOCOL_VERSION_MINOR` | u8   | not of the broadcast                          |
+| 3      | `SERIAL_PREFIX`          | u16  | Same value as in the advertising packet       |
+
+It helps to find, name and connect to a device. Ignore any bytes that follow.
 
 ### Broadcast Modes
 
-The mode is chosen in the app, see _Enabling the Broadcast_, and advertised back as `BEACON_MODE`
-in the scan response, so a host learns the mode from a scan alone.
+The mode is chosen in the app, see _Enabling the Broadcast_, and advertised as `BEACON_MODE`.
 
-| Value  | Mode                   | App setting        | `LEVEL`           | `TANK_VOLUME_TOTAL`, `TANK_TYPE`                          |
-|--------|------------------------|--------------------|-------------------|-----------------------------------------------------------|
-| `0x00` | `BEACON_OFF`           | Broadcast Mode off | `0xFFFF`, connect | Plaintext                                                 |
-| `0x01` | `BEACON_HIGH_SECURITY` | High Security      | AES-CCM           | Hidden (`0xFFFF`, `0xFF`)                                 |
-| `0x02` | `BEACON_MED_SECURITY`  | Medium Security    | AES-CCM           | Plaintext for one minute after a change, hidden otherwise |
-| `0x03` | `BEACON_LOW_SECURITY`  | Low Security       | AES-CCM           | Plaintext                                                 |
-| `0x04` | `BEACON_PLAIN`         | Open               | Plaintext         | Plaintext                                                 |
+| Value           | Mode          | `LEVEL`, `TANK_VOLUME_TOTAL`, `TANK_TYPE` | `MIC`       |
+|-----------------|---------------|-------------------------------------------|-------------|
+| `0x00`          | Off (default) | Unknown (`0xFFFF`, `0xFFFF`, `0xFF`)      | Zero        |
+| `0x01`          | Encrypted     | AES-CCM                                   | AES-CCM tag |
+| `0x04`          | Open          | Plaintext                                 | Zero        |
+| `0x02`, `0x03`  | Reserved      |                                           |             |
+| `0x05` - `0x0F` | Reserved      |                                           |             |
 
-- `BEACON_OFF` (default) - The level is not broadcast: `LEVEL` is `0xFFFF` and the host has to
-  connect to read live data. The advertising packet still goes out so the device stays
-  discoverable, and the tank description is still in the scan response.
-- `BEACON_HIGH_SECURITY` - Everything that can be encrypted is, and the two fields that cannot be are
-  withheld instead, so a scan tells an eavesdropper only that an STRx is present.
-- `BEACON_MED_SECURITY` - The level is readable only by a host holding the key. The tank
-  description is broadcast in plaintext for one minute after a change to `TANK_VOLUME_TOTAL`,
-  `TANK_TYPE` or to this mode itself, and withheld as in `BEACON_HIGH_SECURITY` otherwise.
-  `CONFIG_CHANGE_COUNTER` moves when the window opens, so a listener that reacts to it reads the
-  new description inside the window.
-- `BEACON_LOW_SECURITY` - The level is readable only by a host holding the key, while the tank
-  description stays visible to anyone.
-- `BEACON_PLAIN` - No protection. Anyone in radio range can read the tank level and description
-  without connecting.
-- `0x05` - `0x0F` - Reserved for further broadcast modes. A host that does not recognise the value
-  must not parse `LEVEL`.
-
-`BEACON_MODE` is not authenticated, so a host that has already seen a device advertise one of the
-`BEACON_*_SECURITY` modes must not accept a downgrade to `BEACON_PLAIN`.
+- Off - The packet still goes out, so the device stays discoverable.
+- Encrypted - Only a host holding the key reads the values. If the device cannot encrypt, it sends
+  the unknown values with a zero `MIC` and never falls back to plaintext. Such a message does not
+  verify and gives no values.
+- Open - Anyone in radio range can read the values.
 
 ### Broadcast Encryption
 
-In the three `BEACON_*_SECURITY` modes the `LEVEL` field of the advertising packet is encrypted
-and `MIC` carries the tag that authenticates it. In `BEACON_PLAIN` both go out unprotected and `MIC`
-is transmitted as zero.
+In Encrypted the tank data is hidden, and `MIC` protects the header and the tank data against changes:
+
+| Offset  | Field                                     | Without the key | Protected by `MIC` |
+|---------|-------------------------------------------|-----------------|--------------------|
+| 0 - 10  | Header                                    | Readable        | Yes                |
+| 11 - 15 | `LEVEL`, `TANK_VOLUME_TOTAL`, `TANK_TYPE` | Encrypted       | Yes                |
+| 16 - 19 | `MIC`                                     | Readable        |                    |
+
+So product, serial number digits, mode and counters are readable by anyone. The company ID, the
+Bluetooth address and the scan response are not protected.
 
 | Parameter       | Value                                                                      |
 |-----------------|----------------------------------------------------------------------------|
 | Algorithm       | AES-128 in CCM mode (RFC 3610)                                             |
 | Key             | 128 bit, the Encryption Key shown in the app, see _Enabling the Broadcast_ |
-| Plaintext       | `LEVEL`, 2 bytes, little-endian                                            |
+| Plaintext       | Everything between the header and `MIC`, 5 bytes in this layout            |
 | Nonce length    | 13 bytes (`L = 2`)                                                         |
 | Tag length      | 4 bytes, transmitted as `MIC`                                              |
-| Associated data | 1 byte, `BEACON_MODE`                                                      |
-
-The 4 byte tag is the size the 31 byte advertisement can afford: a random forgery passes with
-probability 2^-32 per attempt, which is ample against an attacker who gets one attempt per accepted
-message, but not the 2^-128 a full tag would give. The counter rules below are what keep it at one
-attempt per message, a host must not accept a message counter it has already seen.
-
-Ciphertext and tag together are 2 + 4 bytes, which is what `LEVEL` and `MIC` hold in the advertising
-packet.
+| Associated data | The header, 11 bytes (offsets 0-10)                                        |
 
 #### Nonce
 
@@ -271,81 +266,83 @@ packet-beta
 0-15: "SERIAL_PREFIX (u16)"
 16-31: "BOOT_COUNTER (u16)"
 32-55: "MESSAGE_COUNTER (u24)"
-56-63: "CONFIG_CHANGE_COUNTER (u8)"
-64-103: "RESERVED (5 bytes, zero)"
+56-103: "RESERVED (6 bytes, zero)"
 ```
 
-Every field is one the host already has after a single scan: `SERIAL_PREFIX` and `BOOT_COUNTER` come
-from the scan response, `MESSAGE_COUNTER` and `CONFIG_CHANGE_COUNTER` from the advertising packet it
-is verifying. `CONFIG_CHANGE_COUNTER` goes in as the byte is transmitted, with the reserved bits
-`b4-7` masked off, so a flag added there later does not break verification.
-
-The nonce is neither secret nor unpredictable, it only has to be unique: **the same key must never
-encrypt twice under the same nonce**. With a 2 byte plaintext a repeat would hand an eavesdropper
-the difference of two levels and open the door to forgery, so the counter rules below are part of
-the protocol rather than an implementation detail.
-
-`SERIAL_PREFIX` is in the nonce so that two devices which end up sharing a key cannot collide even
-when their counters line up.
-
-The fields fill 8 of the 13 bytes. An 8 byte nonce would be legal too, but `L = 2` is the profile
-every implementation supports, and since the nonce is never transmitted the reserved bytes cost
-nothing and leave room for a further field without changing the CCM parameters.
-
-`CONFIG_CHANGE_COUNTER` is in the nonce so that a message and the configuration it was broadcast
-under verify together: a host that pairs an old level with a newer scan response fails the tag.
+All fields are taken from the header as transmitted, little-endian.
 
 #### Associated Data
 
-One byte, `BEACON_MODE` as the scan response carries it, with the reserved bits `b4-7` masked off.
-It is authenticated but not encrypted.
+The 11 header bytes exactly as received, with the reserved bits of `MODE_FLAGS` included. A change to
+any of them makes the tag fail to verify.
 
-The mode is the one thing worth binding that the nonce does not already carry. Identity and counters
-are in the nonce, and CCM covers the nonce in the tag, so repeating them as associated data would
-add nothing.
+#### Reading an Encrypted Message
 
-Binding the mode means a change between two `BEACON_*_SECURITY` modes on the air makes the tag fail
-to verify. A downgrade to `BEACON_PLAIN` cannot be caught this way, since that mode carries
-no tag at all, which is why _Broadcast Modes_ asks the host to refuse the downgrade itself.
+`MIC` is the standard CCM tag, so any AES-CCM library verifies it. Most take the encrypted data and
+`MIC` as one input, in the order received. If it does not verify, discard the message. In Python, with
+the [cryptography](https://cryptography.io) package:
+
+```python
+import struct
+from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+def read_encrypted(key, payload):
+    header = payload[:11]
+    nonce = header[2:4] + header[5:10] + bytes(6)
+    # Raises InvalidTag if MIC does not verify
+    data = AESCCM(key, tag_length=4).decrypt(nonce, payload[11:], header)
+    return struct.unpack("<HHB", data[:5])  # LEVEL, TANK_VOLUME_TOTAL, TANK_TYPE
+```
+
+A complete parser and scanner with the counter rules is in the
+[Python example](https://github.com/Simarine/strx-ble-broadcast-protocol/tree/master/examples/python).
 
 #### Counter Rules
 
-`MESSAGE_COUNTER` advances once per second and is 24 bit, so it wraps after roughly 194 days of
-uninterrupted broadcasting. `BOOT_COUNTER` is therefore an epoch counter rather than strictly a boot
-counter: the device increments and persists it on every boot **and** whenever `MESSAGE_COUNTER`
-wraps. The two together count up monotonically and give 2^40 messages per key.
+`(BOOT_COUNTER, MESSAGE_COUNTER)` only counts up under one key, so no nonce repeats. After 65536
+steps of `BOOT_COUNTER` the key has to be replaced with **Regenerate Encryption Key** in the app. A
+factory reset restarts `BOOT_COUNTER` and replaces the key.
 
-When `BOOT_COUNTER` itself wraps, after 65536 epochs, nonces start repeating under the same key.
-The device does not replace the key by itself, so the key has to be regenerated before then with
-**Regenerate Encryption Key** in the app. At one epoch per boot, or per 194 days of uninterrupted
-broadcasting, this is not reached in practice.
+A host must:
 
-A factory reset puts `BOOT_COUNTER` back to zero, and is only allowed to do so because it replaces
-the key in the same operation, see _Enabling the Broadcast_. Counters may restart because the key
-they were paired with is gone; restarting them under the old key would repeat nonces.
+- Reject an Encrypted message whose `(BOOT_COUNTER, MESSAGE_COUNTER)` pair is not newer than the last
+  one it **verified** from that device. Only a verified `MIC` moves this pair.
+- Keep a separate last pair for Open and reject older Open messages against it. It must never be
+  compared with Encrypted messages.
+- Accept repeats of the last pair as normal, since each message is advertised several times.
+- Mark a device as "seen Encrypted" only when an Encrypted message **verified**, and refuse Open from
+  it after that.
+- Store the last verified pair, the Open pair and "seen Encrypted" across restarts.
+- Clear all three when the user enters a different key. The same key again changes nothing.
+- Let the user clear all three by hand, after a factory reset of a device in Open or a deliberate
+  change from Encrypted to Open.
 
-A host must reject any message whose `(BOOT_COUNTER, MESSAGE_COUNTER)` pair is not newer than the
-last one it accepted from that device, and has to be given the key again after a factory reset:
-the device it knew now broadcasts under a new key and counters that start from zero. Note that the
-advertising interval is shorter than the message interval, so the same message is broadcast several
-times before the counter moves on: repeats of the counter last accepted are expected and are not
-replays.
+Off and Open carry no tag, so both can be forged. Before the first verified message a forged Open
+message is taken as genuine, and with high counters it blocks a device in Open until the state is
+cleared. A forged Off or Encrypted message can hide the values until the next genuine message.
 
-### Reading the Broadcast Level
+#### Test Vectors
 
-`LEVEL` carries a value only while the broadcast is on; with Broadcast Mode off it is transmitted
-as `0xFFFF` and the host must connect to read live data.
+STR1, `SERIAL_PREFIX` 1234, `BOOT_COUNTER` 7, `MESSAGE_COUNTER` 1000, `LEVEL` 635,
+`TANK_VOLUME_TOTAL` 200, `TANK_TYPE` `FRESH_WATER`:
 
-The tank volume in liters is derived by the host as `LEVEL / 1000 × TANK_VOLUME_TOTAL`, using
-`TANK_VOLUME_TOTAL` from the scan response. In `BEACON_HIGH_SECURITY`, and in `BEACON_MED_SECURITY`
-outside its window, that field is withheld, so the host can show a percentage but no volume until it
-connects.
+```text
+Key        00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F
+Nonce      D2 04 07 00 E8 03 00 00 00 00 00 00 00
+```
+
+Payload after the company ID:
+
+```text
+Off        01 01 D2 04 00 07 00 E8 03 00 01 FF FF FF FF FF 00 00 00 00
+Encrypted  01 01 D2 04 01 07 00 E8 03 00 01 99 FD E6 0B A5 89 F0 7D 86
+Open       01 01 D2 04 04 07 00 E8 03 00 01 7B 02 C8 00 01 00 00 00 00
+```
 
 ### Constructing the Display Name
 
-Neither the advertising packet nor the scan response carries a name AD type, the 31 available bytes
-are used for service data instead. The host application therefore derives the display name from the
-scan response payload:
+Neither packet carries a name. The host derives the display name from the header of the advertising
+packet, or from the scan response:
 
 ```text
 <PRODUCT_NAME>-<SERIAL_PREFIX>
@@ -358,6 +355,10 @@ scan response payload:
 | `0x01`         | `STR1`         |
 | `0x02`         | `STR2`         |
 | `0x03`         | `STR3`         |
+| `0x04`         | `STR4`         |
+| `0x05`         | `STR5`         |
+| `0x06`-`0x0F`  | `STRx`         |
+| Any other      | `Simarine`     |
 
 `SERIAL_PREFIX` is rendered as **four decimal digits, zero-padded**. The device transmits
 `serial_number % 10000`, so a serial ending in `0042` arrives as the value `42` and must still be
@@ -365,19 +366,17 @@ displayed as `0042` to match the label printed on the device.
 
 **Examples:**
 
-| `PRODUCT_TYPE` | `SERIAL_PREFIX` | Display name |
-|----------------|-----------------|--------------|
-| `0x01`         | `1234`          | `STR1-1234`  |
-| `0x02`         | `5678`          | `STR2-5678`  |
-| `0x03`         | `42`            | `STR3-0042`  |
+| `PRODUCT_TYPE` | `SERIAL_PREFIX` | Display name    |
+|----------------|-----------------|-----------------|
+| `0x01`         | `1234`          | `STR1-1234`     |
+| `0x02`         | `5678`          | `STR2-5678`     |
+| `0x03`         | `42`            | `STR3-0042`     |
+| `0x06`         | `1234`          | `STRx-1234`     |
+| `0x10`         | `1234`          | `Simarine-1234` |
 
 This provides users with a unique identifier matching the physical device label.
 
-**Edge cases:**
-
-- `SERIAL_PREFIX = 0xFFFF` - Serial number not yet provisioned. Show the product name alone.
-- Unknown `PRODUCT_TYPE` - A newer product than the host knows about. Fall back to `STRx` rather
-  than discarding the device, so it stays selectable.
+`SERIAL_PREFIX = 0xFFFF` means the serial number is not provisioned yet: show the product name alone.
 
 Once connected, the standard GATT Device Name characteristic (`0x2A00`) returns the product name
 directly and can be used instead of the `PRODUCT_TYPE` mapping.

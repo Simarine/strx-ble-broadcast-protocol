@@ -30,8 +30,17 @@ jobs:
             exit 1
           fi
 
+      - name: Check that the company ID is not the temporary one
+        run: |
+          if grep -inE '(company id[:*]* `|^COMPANY_ID = )0xFFFF' STRx-ble-advertising.md examples/python/strx_broadcast.py; then
+            echo "The company ID is still the temporary 0xFFFF" >&2
+            exit 1
+          fi
+
       - name: Run the parser tests
-        run: python -m unittest discover -s examples/python
+        run: |
+          pip install -q -r examples/python/requirements.txt
+          python -m unittest discover -s examples/python
 
       - name: Export HTML
         run: |
